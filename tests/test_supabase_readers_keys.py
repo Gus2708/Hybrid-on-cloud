@@ -451,3 +451,83 @@ class TestTunnelHeartbeatReader:
         assert rows == {}
         assert len(captured) == 1
         assert captured[0].get_header("Authorization") == "Bearer anon-tunnel"
+
+
+class TestSyncVentasReconcileReader:
+    def test_reconcile_head_count_uses_service_key(self, monkeypatch, tmp_path):
+        import time as _time
+        import supabase_rest
+        import sync_ventas
+
+        monkeypatch.setattr(supabase_rest, "REST_URL", "https://example.supabase.co")
+        monkeypatch.setattr(supabase_rest, "ANON_KEY", "anon-ventas-key")
+        monkeypatch.setattr(supabase_rest, "SERVICE_KEY", "service-ventas-secret")
+        monkeypatch.setattr(supabase_rest, "_ANON_FALLBACK_WARNED", False)
+        monkeypatch.setattr(sync_ventas, "SUPABASE_REST_URL", "https://example.supabase.co")
+        monkeypatch.setattr(sync_ventas, "SUPABASE_ANON_KEY", "anon-ventas-key")
+        monkeypatch.setattr(sync_ventas, "BASE_DIR", str(tmp_path))
+
+        # Recent reconcile timestamp so reconcile_ventas skips full orphan scan when counts match.
+        (tmp_path / "ventas_last_reconcile.json").write_text(
+            json.dumps({"last_reconcile": _time.time()}), encoding="utf-8"
+        )
+        (tmp_path / "MAESTRO_CLIENTES.csv").write_text(
+            "CLT_CODIGO\nC1\nC2\n", encoding="utf-8"
+        )
+
+        captured = []
+
+        def fake_retry_http(url, method="GET", data=None, timeout=30, headers=None):
+            captured.append((url, method, headers))
+            return _make_urlopen_response(b"", status=200, headers={"content-range": "*/2"})
+
+        monkeypatch.setattr(sync_ventas, "_retry_http", fake_retry_http)
+
+        sync_ventas.reconcile_ventas(force=False)
+
+        assert len(captured) == 1
+        url, method, headers = captured[0]
+        assert url == "https://example.supabase.co/rest/v1/clientes?select=count"
+        assert method == "HEAD"
+        assert headers["Authorization"] == "Bearer service-ventas-secret"
+        assert headers["apikey"] == "anon-ventas-key"
+        assert headers["Prefer"] == "count=exact"
+
+    def test_reconcile_head_count_fallback_anon_warns_once(self, monkeypatch, tmp_path, capsys):
+        import time as _time
+        import supabase_rest
+        import sync_ventas
+
+        monkeypatch.setattr(supabase_rest, "REST_URL", "https://example.supabase.co")
+        monkeypatch.setattr(supabase_rest, "ANON_KEY", "anon-ventas-only")
+        monkeypatch.setattr(supabase_rest, "SERVICE_KEY", "")
+        monkeypatch.setattr(supabase_rest, "_ANON_FALLBACK_WARNED", False)
+        monkeypatch.setattr(sync_ventas, "SUPABASE_REST_URL", "https://example.supabase.co")
+        monkeypatch.setattr(sync_ventas, "SUPABASE_ANON_KEY", "anon-ventas-only")
+        monkeypatch.setattr(sync_ventas, "BASE_DIR", str(tmp_path))
+
+        (tmp_path / "ventas_last_reconcile.json").write_text(
+            json.dumps({"last_reconcile": _time.time()}), encoding="utf-8"
+        )
+        (tmp_path / "VENTAS_CABECERA.csv").write_text("THT_IDUNICO\n1\n", encoding="utf-8")
+        (tmp_path / "MAESTRO_CLIENTES.csv").write_text("CLT_CODIGO\nC1\n", encoding="utf-8")
+
+        captured = []
+
+        def fake_retry_http(url, method="GET", data=None, timeout=30, headers=None):
+            captured.append((url, method, headers))
+            return _make_urlopen_response(b"", status=200, headers={"content-range": "*/1"})
+
+        monkeypatch.setattr(sync_ventas, "_retry_http", fake_retry_http)
+
+        sync_ventas.reconcile_ventas(force=False)
+
+        assert len(captured) == 2
+        for _, method, headers in captured:
+            assert method == "HEAD"
+            assert headers["Authorization"] == "Bearer anon-ventas-only"
+            assert headers["Prefer"] == "count=exact"
+        out = capsys.readouterr().out
+        assert out.count("ADVERTENCIA") == 1
+        assert "anon-ventas-only" not in out
+

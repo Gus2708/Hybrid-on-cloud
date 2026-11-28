@@ -625,7 +625,11 @@ def reconcile_ventas(force: bool = False):
                         with open(csv_path, 'rb') as f_cnt:
                             loc_count = max(0, sum(1 for _ in f_cnt) - 1)
                     u_cnt = f"{SUPABASE_REST_URL.rstrip('/')}/rest/v1/{t_name}?select=count"
-                    headers_cnt = {"apikey": SUPABASE_ANON_KEY, "Authorization": f"Bearer {SUPABASE_ANON_KEY}", "Prefer": "count=exact"}
+                    try:
+                        from supabase_rest import build_write_headers as _build_count_headers
+                        headers_cnt = _build_count_headers(extra_prefer="count=exact")
+                    except Exception:
+                        headers_cnt = {**HEADERS, "Prefer": "count=exact"}
                     r_cnt = _retry_http(u_cnt, method="HEAD", headers=headers_cnt, timeout=4)
                     if r_cnt:
                         cr = r_cnt.headers.get("content-range", "")
