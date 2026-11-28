@@ -66,8 +66,10 @@ _state = {
 
 # ─── Supabase: usar el mismo helper del backend ──────────────────────────────
 try:
+    import supabase_rest as _supabase_rest
     from supabase_rest import build_write_headers
 except Exception:
+    _supabase_rest = None
     build_write_headers = None
 
 try:
@@ -82,19 +84,23 @@ ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", _ANON) or ""
 
 
 def _write_headers(extra_prefer=None):
-    """Headers de escritura: usa build_write_headers si existe, si no los arma solos."""
+    """Headers Supabase (lectura y escritura): usa build_write_headers si existe."""
     if build_write_headers is not None:
         try:
             return build_write_headers(extra_prefer)
         except Exception:
             pass
     write_key = os.environ.get("SUPABASE_SERVICE_KEY", _SERV) or ANON_KEY
-    return {
-        "apikey": ANON_KEY,
+    headers = {
+        "apikey": ANON_KEY or write_key,
         "Authorization": f"Bearer {write_key}",
         "Content-Type": "application/json",
-        "Prefer": extra_prefer or "return=minimal,resolution=merge-duplicates",
     }
+    if extra_prefer is None:
+        headers["Prefer"] = "return=minimal,resolution=merge-duplicates"
+    elif extra_prefer:
+        headers["Prefer"] = extra_prefer
+    return headers
 
 
 def _http(method, url, headers, body=None, timeout=15):
@@ -114,7 +120,8 @@ def _http(method, url, headers, body=None, timeout=15):
 
 
 def supabase_ready():
-    return bool(REST_URL and ANON_KEY)
+    has_key = (_supabase_rest.get_active_key_type() != "none") if _supabase_rest is not None else bool(ANON_KEY)
+    return bool(REST_URL and has_key)
 
 
 def upsert_tunnel(servicio, url, tunnel_state, last_error=None):
@@ -285,11 +292,9 @@ def _fetch_tunnel_config():
     try:
         import urllib.request
         url = f"{REST_URL.rstrip('/')}/rest/v1/tunnel_config?select=servicio,url,tunnel_state,updated_at,last_error&order=servicio"
-        req = urllib.request.Request(url, headers={
-            "apikey": ANON_KEY,
-            "Authorization": f"Bearer {ANON_KEY}",
-            "Accept": "application/json",
-        })
+        headers = _write_headers(extra_prefer="")
+        headers["Accept"] = "application/json"
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         for row in data:

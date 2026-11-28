@@ -65,33 +65,37 @@ def check_csv():
 def check_config():
     print("\n[2/4] Verificando configuración Supabase...")
     try:
-        from config import SUPABASE_REST_URL, SUPABASE_ANON_KEY, TASA_BS_DEFAULT
+        from config import TASA_BS_DEFAULT
+        import supabase_rest
     except Exception as e:
-        _err(f"No se pudo importar config: {e}")
-        return None, None
+        _err(f"No se pudo importar config/supabase_rest: {e}")
+        return None, "none"
 
-    if not SUPABASE_REST_URL:
+    rest_url = supabase_rest.REST_URL
+    key_type = supabase_rest.get_active_key_type()
+
+    if not rest_url:
         _err("SUPABASE_REST_URL no configurada")
     else:
-        _ok(f"SUPABASE_REST_URL: {SUPABASE_REST_URL}")
+        _ok(f"SUPABASE_REST_URL: {rest_url}")
 
-    if not SUPABASE_ANON_KEY:
-        _err("SUPABASE_ANON_KEY no configurada")
+    if key_type == "service_role":
+        _ok("Clave Supabase en uso: service_role (SUPABASE_SERVICE_KEY configurada)")
+    elif key_type == "anon":
+        _err("Clave Supabase en uso: anon (FALLBACK — falta SUPABASE_SERVICE_KEY; fallará al cerrar lecturas anon en RLS)")
     else:
-        _ok(f"SUPABASE_ANON_KEY: ...{SUPABASE_ANON_KEY[-12:]} (últimos 12 chars)")
+        _err("Clave Supabase no configurada (faltan SUPABASE_SERVICE_KEY y SUPABASE_ANON_KEY)")
 
     _inf(f"TASA_BS_DEFAULT: {TASA_BS_DEFAULT} Bs/USD")
 
-    return SUPABASE_REST_URL, SUPABASE_ANON_KEY
+    return rest_url, key_type
 
 
-def check_get(rest_url: str, anon_key: str):
+def check_get(rest_url: str, _unused_key: str = ""):
     print("\n[3/4] Probando GET a Supabase REST (tabla productos)...")
+    import supabase_rest
     url = f"{rest_url.rstrip('/')}/rest/v1/productos?limit=3"
-    headers = {
-        "apikey": anon_key,
-        "Authorization": f"Bearer {anon_key}",
-    }
+    headers = supabase_rest.build_write_headers(extra_prefer="")
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -112,15 +116,16 @@ def check_get(rest_url: str, anon_key: str):
         if e.code == 404:
             _inf("  -> La tabla 'productos' puede no existir. Crear con sql/crear_tabla_productos.sql")
         elif e.code == 401:
-            _inf("  -> ANON_KEY inválida o RLS bloqueando acceso anónimo")
+            _inf("  -> Clave inválida o RLS bloqueando acceso (revisar SUPABASE_SERVICE_KEY en .env)")
         return False
     except Exception as e:
         _err(f"Excepción: {e}")
         return False
 
 
-def check_upsert(rest_url: str, anon_key: str):
+def check_upsert(rest_url: str, _unused_key: str = ""):
     print("\n[4/4] Probando upsert de prueba (1 fila dummy)...")
+    import supabase_rest
     url = f"{rest_url.rstrip('/')}/rest/v1/productos?on_conflict=codigo_interno"
     payload = [{
         "codigo_interno": "TEST-DIAG-001",
@@ -132,12 +137,7 @@ def check_upsert(rest_url: str, anon_key: str):
         "existencia":     0.0,
     }]
     data = json.dumps(payload).encode("utf-8")
-    headers = {
-        "apikey": anon_key,
-        "Authorization": f"Bearer {anon_key}",
-        "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates",
-    }
+    headers = supabase_rest.build_write_headers(extra_prefer="resolution=merge-duplicates")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -166,24 +166,25 @@ def main():
     print("=" * 55)
 
     r1 = check_csv()
-    rest_url, anon_key = check_config()
+    rest_url, key_type = check_config()
 
-    if not rest_url or not anon_key:
+    if not rest_url or key_type == "none":
         print("\n[DIAG] Sin configuración REST válida. Parar aquí.")
         print("       -> Editar config.py o crear archivo .env con:")
         print("         SUPABASE_REST_URL=https://tu-proyecto.supabase.co")
         print("         SUPABASE_ANON_KEY=eyJ...")
+        print("         SUPABASE_SERVICE_KEY=eyJ...")
         sys.exit(1)
 
-    r3 = check_get(rest_url, anon_key)
-    r4 = check_upsert(rest_url, anon_key)
+    r3 = check_get(rest_url)
+    r4 = check_upsert(rest_url)
 
     print("\n" + "=" * 55)
     print("  RESUMEN")
     print("=" * 55)
     resultados = [
         ("CSV fuente",      r1),
-        ("Config Supabase", bool(rest_url and anon_key)),
+        ("Config Supabase", bool(rest_url and key_type != "none")),
         ("GET REST",        r3),
         ("Upsert REST",     r4),
     ]
@@ -193,6 +194,7 @@ def main():
         print(f"  {estado:6s}  {nombre}")
         if not ok:
             all_ok = False
+    print(f"  Clave activa: {key_type}")
 
     print()
     if all_ok:

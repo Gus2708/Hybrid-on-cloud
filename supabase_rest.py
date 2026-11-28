@@ -27,8 +27,35 @@ REST_URL = os.environ.get("SUPABASE_REST_URL", _REST_URL) or ""
 ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", _ANON_KEY) or ""
 SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", _SERVICE_KEY) or ""
 
+_ANON_FALLBACK_WARNED = False
+
+
+def get_active_key_type() -> str:
+    """Devuelve 'service_role', 'anon' o 'none' según la clave activa sin exponer secretos."""
+    if SERVICE_KEY:
+        return "service_role"
+    if ANON_KEY:
+        return "anon"
+    return "none"
+
+
+def warn_if_anon_fallback() -> bool:
+    """Advierte una única vez si falta SUPABASE_SERVICE_KEY y se cae a ANON_KEY."""
+    global _ANON_FALLBACK_WARNED
+    if SERVICE_KEY or not ANON_KEY or _ANON_FALLBACK_WARNED:
+        return False
+    _ANON_FALLBACK_WARNED = True
+    print(
+        "[SUPABASE REST] ADVERTENCIA: SUPABASE_SERVICE_KEY no configurada; "
+        "usando SUPABASE_ANON_KEY como fallback. Configura SUPABASE_SERVICE_KEY "
+        "en .env antes de cerrar las lecturas anon en RLS."
+    )
+    return True
+
+
 # Debug sin imprimir secretos
 print(f"[SUPABASE REST] REST_URL configurado: {bool(REST_URL)} | ANON_KEY configurado: {bool(ANON_KEY)} | SERVICE_KEY configurado: {bool(SERVICE_KEY)}")
+warn_if_anon_fallback()
 
 # requests es opcional — urllib es el fallback stdlib
 try:
@@ -38,37 +65,32 @@ except ImportError:
 
 
 def _build_headers() -> dict:
-    """
-    Headers para escritura (upsert/delete) en este módulo.
-    'apikey' siempre es la ANON key (así lo espera PostgREST). 'Authorization'
-    usa la SERVICE_KEY si está configurada (escritura elevada); si no, cae a
-    la ANON key, que es el comportamiento actual sin cambios.
-    """
-    write_key = SERVICE_KEY or ANON_KEY
-    return {
-        "apikey": ANON_KEY,
-        "Authorization": f"Bearer {write_key}",
-        "Content-Type": "application/json",
-        "Prefer": "return=minimal,resolution=merge-duplicates",
-    }
+    """Headers por defecto para escritura (delegado a build_write_headers)."""
+    return build_write_headers()
 
 
 def build_write_headers(extra_prefer: str = None) -> dict:
     """
-    Helper reutilizable para que otros módulos (sync_ventas, remote_listener,
-    rates_service, etc.) construyan headers de ESCRITURA con el mismo patrón:
-    'apikey' = ANON_KEY, 'Authorization' = SERVICE_KEY si existe, si no ANON_KEY.
+    Helper central para headers de Supabase (lectura y escritura):
+    'apikey' = ANON_KEY (o SERVICE_KEY si falta ANON_KEY),
+    'Authorization' = Bearer SERVICE_KEY si existe, si no ANON_KEY.
 
-    extra_prefer: valor opcional para el header 'Prefer' (por defecto
-    'return=minimal,resolution=merge-duplicates', igual que _build_headers()).
+    extra_prefer:
+      - None (por defecto): 'return=minimal,resolution=merge-duplicates'
+      - "" (cadena vacía): omite el header 'Prefer' (lecturas GET)
+      - str no vacío: usa ese valor exacto (p. ej. 'count=exact')
     """
-    write_key = SERVICE_KEY or ANON_KEY
+    warn_if_anon_fallback()
+    active_key = SERVICE_KEY or ANON_KEY
     headers = {
-        "apikey": ANON_KEY,
-        "Authorization": f"Bearer {write_key}",
+        "apikey": ANON_KEY or SERVICE_KEY,
+        "Authorization": f"Bearer {active_key}",
         "Content-Type": "application/json",
-        "Prefer": extra_prefer or "return=minimal,resolution=merge-duplicates",
     }
+    if extra_prefer is None:
+        headers["Prefer"] = "return=minimal,resolution=merge-duplicates"
+    elif extra_prefer:
+        headers["Prefer"] = extra_prefer
     return headers
 
 
@@ -124,7 +146,7 @@ def upsert_batch_rest(rows: list, table: str = "productos") -> bool:
     Reintenta hasta 3 veces con backoff exponencial en caso de error transitorio.
     """
     global _retry_count
-    if not REST_URL or not ANON_KEY:
+    if not REST_URL or not (SERVICE_KEY or ANON_KEY):
         print("[REST] REST_URL o ANON_KEY no configurados. Skipping.")
         return False
 
@@ -168,7 +190,7 @@ def test_conexion() -> dict:
     Verifica la conexión a la REST de Supabase.
     Devuelve dict con 'ok' (bool) y 'detalle' (str).
     """
-    if not REST_URL or not ANON_KEY:
+    if not REST_URL or not (SERVICE_KEY or ANON_KEY):
         return {"ok": False, "detalle": "REST_URL o ANON_KEY no configurados"}
 
     url = f"{REST_URL.rstrip('/')}/rest/v1/productos?limit=1"
@@ -186,7 +208,7 @@ def test_conexion() -> dict:
         return {"ok": False, "detalle": str(e)}
 def get_row_count_rest(table: str = "productos") -> int:
     """Devuelve el conteo total de filas en la tabla indicada."""
-    if not REST_URL or not ANON_KEY:
+    if not REST_URL or not (SERVICE_KEY or ANON_KEY):
         return -1
     
     # Usamos Prefer: count=exact para obtener el total en el header 'Content-Range' o similar
@@ -213,7 +235,7 @@ _MIN_SAFE_IDS = 10
 
 def delete_orphans_rest(valid_ids: list, table: str = "productos") -> bool:
     """Elimina filas de la tabla que NO estén en la lista de IDs válidos."""
-    if not REST_URL or not ANON_KEY:
+    if not REST_URL or not (SERVICE_KEY or ANON_KEY):
         return False
     
     # 🛡️ SALVAGUARDA: si hay menos de MIN_SAFE_IDS IDs válidos, NO eliminar.

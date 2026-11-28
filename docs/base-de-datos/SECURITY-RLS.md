@@ -142,11 +142,27 @@ volver a completar la service key.
 
 - No hay `venv` en este proyecto; Python del sistema (`C:\Python314\python.exe`)
   en PATH como `python`.
-- Los módulos que ya soportan el fallback automático anon → service_role son:
-  `supabase_rest.py` (helper central `build_write_headers()`), `sync_ventas.py`,
-  `remote_listener.py` y `rates_service.py`. Los endpoints de solo lectura
-  (`app.py`, `network_util.py`, widgets) siguen usando anon siempre — no
-  necesitan cambios.
-- Si `SUPABASE_SERVICE_KEY` está vacía o no configurada, todo el comportamiento
-  es idéntico al actual (anon key para todo). Es completamente opcional y no
-  genera advertencias en consola si falta.
+- Todos los lectores y escritores del backend en PC PRINCIPAL (`supabase_rest.py`,
+  `app.py`, `network_util.py`, `widget.pyw`, `test_conexion.py`,
+  `tunnel_heartbeat.py`, `sync_ventas.py`, `remote_listener.py`,
+  `rates_service.py`, `sync_ajustes.py`, `sync_proveedores.py`,
+  `subir_ventas_supabase.py`, `zelle_listener.py`) resuelven la clave mediante el
+  mismo helper central `supabase_rest.build_write_headers()`
+  (`SUPABASE_SERVICE_KEY || SUPABASE_ANON_KEY`).
+- Si `SUPABASE_SERVICE_KEY` está vacía o falta y se usa `SUPABASE_ANON_KEY` como
+  fallback, `supabase_rest.py` imprime **una única advertencia al arranque**
+  (y `app.py` la registra también en `api_startup.log`). El fallback sigue activo
+  hasta que las políticas de lectura anon se cierren manualmente.
+- Verificación sin imprimir secretos:
+  - `python test_conexion.py` reporta `Clave Supabase en uso: service_role` (o
+    `anon` en fallback) sin imprimir ningún fragmento de la clave.
+  - `GET http://localhost:5000/api/v1/sync/status` incluye
+    `"supabase_key_type": "service_role"` (o `"anon"` / `"none"`), y
+    `GET http://localhost:5000/health` incluye `checks.supabase.key_type`.
+  - `api_startup.log` registra `[APP] Supabase key en uso: service_role` (sin
+    línea `ADVERTENCIA`) al reiniciar el backend con `SUPABASE_SERVICE_KEY`.
+- `widget_recargo.pyw` puede ejecutarse en PCs de caja y **nunca** debe recibir
+  `SUPABASE_SERVICE_KEY`. Lee la tasa BCV desde la API local de PC PRINCIPAL
+  (`http://PRINCIPAL:5000/api/v1/rates`, configurable vía `PRINCIPAL_API_URL`,
+  con fallback local a `http://localhost:5000/api/v1/rates`), sin consultar
+  Supabase directamente.

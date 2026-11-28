@@ -56,12 +56,16 @@ SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 SUPABASE_REST_URL = os.environ.get("SUPABASE_REST_URL", "")
 SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "")
 
-# SUPABASE_SERVICE_KEY: clave service_role (opcional). Si está presente, las
-# operaciones de ESCRITURA (INSERT/UPDATE/DELETE) la usan en vez de la anon key,
-# lo que permite endurecer las políticas RLS (ver sql/harden_rls.sql) sin dejar
-# de leer con anon. Es opcional: si falta, todo sigue funcionando igual que hoy
-# con la anon key para lectura y escritura, por eso NO se advierte si está vacía.
+# SUPABASE_SERVICE_KEY: clave service_role para el backend en PC PRINCIPAL.
+# Cuando está presente, tanto escrituras como lecturas la usan (vía
+# supabase_rest.build_write_headers) para permitir cerrar las lecturas anon en
+# RLS. Si falta, se mantiene fallback temporal a SUPABASE_ANON_KEY con una
+# advertencia única al arranque en supabase_rest.py.
 SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
+
+# URL base de la API local de PC PRINCIPAL (usada por widget_recargo.pyw en PCs
+# de caja para leer /api/v1/rates sin requerir claves de Supabase).
+PRINCIPAL_API_URL = os.environ.get("PRINCIPAL_API_URL", "")
 
 if not SUPABASE_REST_URL or not SUPABASE_ANON_KEY:
     print("[CONFIG] ADVERTENCIA: SUPABASE_REST_URL y/o SUPABASE_ANON_KEY no configurados.")

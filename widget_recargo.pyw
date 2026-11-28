@@ -23,20 +23,43 @@ try:
 except ImportError:
     HAS_TRAY = False
 
-# --- Configuración de Supabase (misma política que widget.pyw) ---
-# Credenciales desde config.py/.env; si faltan, el widget arranca con las
-# consultas a la nube deshabilitadas en vez de morir. Ver .env.example.
+# --- Configuración de tasas vía API local de PC PRINCIPAL ---
+# Este widget puede ejecutarse en PCs de caja que NO deben tener SUPABASE_SERVICE_KEY.
+# Por eso lee las tasas desde http://<PRINCIPAL>:5000/api/v1/rates en vez de Supabase.
 try:
-    from config import SUPABASE_REST_URL, SUPABASE_ANON_KEY
+    from config import PRINCIPAL_API_URL as _CONFIG_PRINCIPAL_API_URL
 except Exception:
-    SUPABASE_REST_URL = SUPABASE_ANON_KEY = ""
+    _CONFIG_PRINCIPAL_API_URL = ""
 
-# --- Protección de Instancia Única en Puerto 5007 ---
-try:
-    lock_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    lock_socket.bind(('127.0.0.1', 5007))
-except Exception:
-    sys.exit(0)
+DEFAULT_PRINCIPAL_API_URL = "http://PRINCIPAL:5000"
+LOCAL_FALLBACK_API_URL = "http://localhost:5000"
+
+
+def _rate_endpoints(api_url: str = None) -> list:
+    configured = (api_url or os.environ.get("PRINCIPAL_API_URL", "") or _CONFIG_PRINCIPAL_API_URL).strip()
+    if configured:
+        return [f"{configured.rstrip('/')}/api/v1/rates"]
+    return [
+        f"{DEFAULT_PRINCIPAL_API_URL}/api/v1/rates",
+        f"{LOCAL_FALLBACK_API_URL}/api/v1/rates",
+    ]
+
+
+def fetch_bcv_rate(api_url: str = None, timeout: float = 5) -> float:
+    """Lee bcv_usd desde la API local de PC PRINCIPAL (/api/v1/rates) sin usar Supabase."""
+    last_err = None
+    for url in _rate_endpoints(api_url):
+        try:
+            req = urllib.request.Request(url)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode())
+                if isinstance(data, dict) and data.get("bcv_usd"):
+                    return float(data["bcv_usd"])
+        except Exception as e:
+            last_err = e
+    if last_err is not None:
+        raise last_err
+    return 0.0
 
 class PriceRecargoWidget:
     def __init__(self, root):
@@ -242,14 +265,9 @@ class PriceRecargoWidget:
         def task():
             while True:
                 try:
-                    url = f"{SUPABASE_REST_URL}/rest/v1/tazas?nombre=eq.actual&limit=1"
-                    headers = {"apikey": SUPABASE_ANON_KEY, "Authorization": f"Bearer {SUPABASE_ANON_KEY}"}
-                    req = urllib.request.Request(url, headers=headers)
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        data = json.loads(resp.read().decode())
-                        if data:
-                            bcv = data[0].get("bcv_usd", 0)
-                            self.root.after(0, lambda bcv=bcv: self._update_rates_ui(bcv))
+                    bcv = fetch_bcv_rate()
+                    if bcv > 0:
+                        self.root.after(0, lambda bcv=bcv: self._update_rates_ui(bcv))
                 except Exception:
                     # En caso de desconexión, mostrar en rojo suave
                     self.root.after(0, lambda: self.canvas.itemconfig(self.status_ring, outline=self.colors["red"]))
@@ -319,6 +337,12 @@ class PriceRecargoWidget:
         sys.exit()
 
 if __name__ == "__main__":
+    # --- Protección de Instancia Única en Puerto 5007 ---
+    try:
+        lock_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lock_socket.bind(('127.0.0.1', 5007))
+    except Exception:
+        sys.exit(0)
     root = tk.Tk()
     app = PriceRecargoWidget(root)
     root.mainloop()

@@ -12,10 +12,9 @@ import urllib.error
 import json
 
 try:
-    from config import SUPABASE_REST_URL, SUPABASE_ANON_KEY
+    import supabase_rest as _supabase_rest
 except ImportError:
-    SUPABASE_REST_URL = ""
-    SUPABASE_ANON_KEY = ""
+    _supabase_rest = None
 
 
 _DRIVE_CACHE = {}
@@ -90,24 +89,30 @@ def wait_for_drive(path: str, timeout: float = 60.0, interval: float = 3.0) -> b
 
 
 def check_supabase() -> dict:
-    """Verifica conectividad con Supabase. Devuelve {'ok': bool, 'detail': str, 'latency': float}."""
-    if not SUPABASE_REST_URL or not SUPABASE_ANON_KEY:
-        return {"ok": False, "detail": "Sin configuración", "latency": 0}
-    url = f"{SUPABASE_REST_URL.rstrip('/')}/rest/v1/productos?limit=1"
-    headers = {
-        "apikey": SUPABASE_ANON_KEY,
-        "Authorization": f"Bearer {SUPABASE_ANON_KEY}",
-    }
+    """Verifica conectividad con Supabase. Devuelve {'ok': bool, 'detail': str, 'latency': float, 'key_type': str}."""
+    if _supabase_rest is None:
+        return {"ok": False, "detail": "Sin configuración", "latency": 0, "key_type": "none"}
+    rest_url = _supabase_rest.REST_URL
+    key_type = _supabase_rest.get_active_key_type()
+    if not rest_url or key_type == "none":
+        return {"ok": False, "detail": "Sin configuración", "latency": 0, "key_type": key_type}
+    url = f"{rest_url.rstrip('/')}/rest/v1/productos?limit=1"
+    headers = _supabase_rest.build_write_headers(extra_prefer="")
     before = time.time()
     try:
         req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=2.0) as resp:
             latency = (time.time() - before) * 1000
-            return {"ok": resp.getcode() == 200, "detail": f"HTTP {resp.getcode()}", "latency": round(latency, 1)}
+            return {
+                "ok": resp.getcode() == 200,
+                "detail": f"HTTP {resp.getcode()}",
+                "latency": round(latency, 1),
+                "key_type": key_type,
+            }
     except urllib.error.HTTPError as e:
-        return {"ok": False, "detail": f"HTTP {e.code}", "latency": 0}
+        return {"ok": False, "detail": f"HTTP {e.code}", "latency": 0, "key_type": key_type}
     except Exception as e:
-        return {"ok": False, "detail": str(e)[:80], "latency": 0}
+        return {"ok": False, "detail": str(e)[:80], "latency": 0, "key_type": key_type}
 
 
 def get_local_ip() -> str:

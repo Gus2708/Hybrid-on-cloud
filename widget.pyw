@@ -25,15 +25,13 @@ except ImportError:
     HAS_TRAY = False
 
 # --- Configuración ---
-# Las credenciales salen de config.py (que a su vez lee .env). Si faltan, el
-# widget arranca igual pero sin consultar la nube: es la cara visible del
-# sistema y no debe morir por un .env incompleto. El bucle de actualización ya
-# trata ese fallo como "Sin conexión", así que degradar a cadenas vacías
-# equivale a estar sin internet. Ver .env.example.
+# Las credenciales y resolución de clave salen de supabase_rest.py (que a su vez
+# lee config.py/.env). Si faltan, el widget arranca igual pero sin consultar la
+# nube: es la cara visible del sistema y no debe morir por un .env incompleto.
 try:
-    from config import SUPABASE_REST_URL, SUPABASE_ANON_KEY
+    import supabase_rest as _supabase_rest
 except Exception:
-    SUPABASE_REST_URL = SUPABASE_ANON_KEY = ""
+    _supabase_rest = None
 
 HYBRID_PATHS = [
     r'H:\HybridLite\HybridEmpresa\HybridDataBase\TInventario.dat',
@@ -620,6 +618,19 @@ class SerruchoPremiumWidget:
                 lbl = self.integrity_labels[key]
                 self.canvas.itemconfig(lbl, text=txt, fill=color)
 
+    def _fetch_tazas_supabase(self):
+        """Fallback de lectura de tasas desde Supabase usando el helper central."""
+        if _supabase_rest is None or not _supabase_rest.REST_URL or _supabase_rest.get_active_key_type() == "none":
+            return None
+        url = f"{_supabase_rest.REST_URL.rstrip('/')}/rest/v1/tazas?nombre=eq.actual&limit=1"
+        headers = _supabase_rest.build_write_headers(extra_prefer="")
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+            if data:
+                return data[0].get("bcv_usd", 0), data[0].get("binance_p2p", 0)
+        return None
+
     def update_loop(self):
         def task():
             while True:
@@ -640,15 +651,11 @@ class SerruchoPremiumWidget:
                 # Fallback a Supabase solo si API local no responde las tasas
                 if not rates_loaded:
                     try:
-                        url = f"{SUPABASE_REST_URL}/rest/v1/tazas?nombre=eq.actual&limit=1"
-                        headers = {"apikey": SUPABASE_ANON_KEY, "Authorization": f"Bearer {SUPABASE_ANON_KEY}"}
-                        req = urllib.request.Request(url, headers=headers)
-                        with urllib.request.urlopen(req, timeout=5) as resp:
-                            data = json.loads(resp.read().decode())
-                            if data:
-                                bcv, bnb = data[0].get("bcv_usd", 0), data[0].get("binance_p2p", 0)
-                                self.root.after(0, lambda bcv=bcv, bnb=bnb: self._update_rates_ui(bcv, bnb))
-                                rates_loaded = True
+                        pair = self._fetch_tazas_supabase()
+                        if pair:
+                            bcv, bnb = pair
+                            self.root.after(0, lambda bcv=bcv, bnb=bnb: self._update_rates_ui(bcv, bnb))
+                            rates_loaded = True
                     except Exception as e:
                         try:
                             self.root.after(0, lambda: self.canvas.itemconfig(self.diff_label, text="Brecha: --.--% (Sin conexión)"))

@@ -242,11 +242,12 @@ def sync_status():
     global _COUNT_CACHE, _SUPABASE_COUNT_CACHE
     
     try:
-        from config import SUPABASE_REST_URL, SUPABASE_ANON_KEY
+        import supabase_rest
     except ImportError:
         return jsonify({"status": "error", "message": "Config no disponible"}), 500
-    
-    headers = {"apikey": SUPABASE_ANON_KEY, "Authorization": f"Bearer {SUPABASE_ANON_KEY}", "Prefer": "count=exact"}
+
+    rest_url = supabase_rest.REST_URL
+    headers = supabase_rest.build_write_headers(extra_prefer="count=exact")
     force_fresh = bool(request.args.get("fresh"))
     latest_sync_mtime = _get_latest_sync_mtime()
     
@@ -255,7 +256,7 @@ def sync_status():
     try:
         from urllib.parse import urlparse
         import socket
-        parsed_url = urlparse(SUPABASE_REST_URL)
+        parsed_url = urlparse(rest_url)
         host = parsed_url.hostname
         port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
         with socket.create_connection((host, port), timeout=1.5):
@@ -312,7 +313,7 @@ def sync_status():
         elif cached and (now - cached["ts"]) < _SUPABASE_COUNT_CACHE_TTL:
             return cached["count"]
         try:
-            url = SUPABASE_REST_URL.rstrip('/') + "/rest/v1/" + table + "?select=count"
+            url = rest_url.rstrip('/') + "/rest/v1/" + table + "?select=count"
             req = urllib.request.Request(url, headers=headers, method="HEAD")
             with urllib.request.urlopen(req, timeout=2.5) as resp:
                 cr = resp.headers.get("content-range", "*/0")
@@ -356,7 +357,8 @@ def sync_status():
         "status": "ok" if all_ok else "mismatch", 
         "entities": result,
         "is_syncing": locked,
-        "last_monitor": last_mon
+        "last_monitor": last_mon,
+        "supabase_key_type": supabase_rest.get_active_key_type(),
     })
 
 @app.route("/api/v1/tunnel/status", methods=["GET"])
@@ -496,6 +498,16 @@ if __name__ == "__main__":
             else:
                 _log_startup(f"[APP] No se pudo enlazar al puerto {port} tras {max_retries} intentos. Abortando.")
                 sys.exit(1)
+
+    try:
+        import supabase_rest
+        key_type = supabase_rest.get_active_key_type()
+        if key_type == "anon":
+            _log_startup("[APP] ADVERTENCIA: SUPABASE_SERVICE_KEY no configurada; usando SUPABASE_ANON_KEY como fallback.")
+        else:
+            _log_startup(f"[APP] Supabase key en uso: {key_type}")
+    except Exception:
+        pass
 
     try:
         from waitress import serve
