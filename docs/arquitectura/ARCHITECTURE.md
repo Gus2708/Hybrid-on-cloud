@@ -47,6 +47,7 @@ Para evitar saturar la conexión a internet y garantizar la estabilidad del sist
 ### Tabla `productos`
 *   `precio_venta`: Precio en USD con IVA incluido.
 *   `existencia`: Cantidad física disponible.
+*   `referencia`: Referencia de proveedor (`PRD_REFERENCIA` en HybridLite), sincronizada recortada (`''` cuando está vacía, respetando `NOT NULL DEFAULT ''`).
 
 ### Tabla `ventas`
 *   `total_neto`: Monto total cobrado en USD.

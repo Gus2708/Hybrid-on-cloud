@@ -19,6 +19,39 @@ def test_get_row_hash():
     row2["existencia"] = 6.0
     assert get_row_hash(row1) != get_row_hash(row2)
 
+
+def test_get_row_hash_detects_referencia_change():
+    base = {
+        "codigo_interno": "01001",
+        "descripcion": "DESAGUE DE PISO 4 ANTIOLOR REDONDO GRIVEN",
+        "costo": 5.0,
+        "precio_venta": 8.0,
+        "existencia": 4.0,
+        "codigo_barras": "SIN_CODIGO",
+        "referencia": "",
+        "unidad": "UND",
+    }
+    updated = {**base, "referencia": "A367-SD-10DR"}
+    assert get_row_hash(base) != get_row_hash(updated)
+
+
+def test_load_csv_preserves_referencia_trimmed_and_empty(tmp_path):
+    csv_file = tmp_path / "referencias.csv"
+    long_ref = "R" * 120
+    content = (
+        "CODIGO_INTERNO,DESCRIPCION,UNIDAD,CODIGO_BARRAS,REFERENCIA,COSTO,PRECIO_VENTA,EXISTENCIA\n"
+        "01001,DESAGUE GRIVEN,UND,A367-SD-10DR,  A367-SD-10DR  ,5,8,4\n"
+        "01002,TUBO PVC,UND,SIN_CODIGO,,2,3.5,10\n"
+        f"01003,LARGO,UND,SIN_CODIGO,{long_ref},1,2,1\n"
+    )
+    csv_file.write_text(content, encoding="utf-8-sig")
+
+    rows = _load_csv(str(csv_file))
+    assert len(rows) == 3
+    assert rows[0]["referencia"] == "A367-SD-10DR"
+    assert rows[1]["referencia"] == ""
+    assert rows[2]["referencia"] == "R" * 100
+
 def test_load_csv(tmp_path):
     csv_file = tmp_path / "test.csv"
     content = "CODIGO_INTERNO,DESCRIPCION,UNIDAD,CODIGO_BARRAS,REFERENCIA,COSTO,PRECIO_VENTA,EXISTENCIA\n"
