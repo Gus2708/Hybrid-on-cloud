@@ -2,6 +2,13 @@
 -- crear_tabla_productos.sql
 -- Tabla de productos para Hybrid on Cloud
 -- Ejecutar en: Supabase → SQL Editor
+--
+-- PROPIEDAD DE POLÍTICAS (NO REDEFINIR AQUÍ):
+-- Las políticas de lectura (SELECT) y las políticas de comandos_remotos
+-- son propiedad de las migraciones de el-serrucho-go (supabase/migrations,
+-- fases P1-P4 del anon read hardening); las de escritura service_role viven
+-- en sql/harden_rls.sql. Este script solo define tabla, índices, trigger y
+-- habilita RLS para que re-ejecutarlo nunca reabra lecturas ni escrituras anon.
 -- =============================================================
 
 -- 1. Crear la tabla
@@ -51,29 +58,15 @@ CREATE TRIGGER trg_productos_actualizado_en
 
 -- =============================================================
 -- 6. Row Level Security (RLS)
--- Habilitar RLS pero permitir lectura pública (anon key)
--- y escritura solo con service_role (para sync.py con anon key
--- en modo upsert, necesitas también la policy de INSERT/UPDATE)
+-- Habilitar RLS y limpiar políticas anon legacy si existían.
+-- Las políticas de lectura (authenticated) y service_role se gestionan
+-- en el-serrucho-go/supabase/migrations (fases P1-P4) y sql/harden_rls.sql.
 -- =============================================================
 
 ALTER TABLE public.productos ENABLE ROW LEVEL SECURITY;
 
--- Política: lectura pública (anon puede hacer SELECT)
 DROP POLICY IF EXISTS "Lectura publica productos" ON public.productos;
-CREATE POLICY "Lectura publica productos"
-    ON public.productos
-    FOR SELECT
-    USING (true);
-
--- Política: inserción/actualización con anon key
--- (si prefieres restringir solo a service_role, eliminar esta policy
---  y usar SUPABASE_SERVICE_ROLE_KEY en sync.py en vez de anon key)
 DROP POLICY IF EXISTS "Escritura anon productos" ON public.productos;
-CREATE POLICY "Escritura anon productos"
-    ON public.productos
-    FOR ALL
-    USING (true)
-    WITH CHECK (true);
 
 -- =============================================================
 -- 7. Verificación

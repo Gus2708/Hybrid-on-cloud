@@ -1,17 +1,18 @@
-# SECURITY-RLS.md — Migración a `service_role` para escrituras
+# SECURITY-RLS.md — Migración a `service_role` y endurecimiento RLS
 
-Este documento describe cómo activar el modo de escritura restringida en Supabase
-para las tablas `productos`, `ventas`, `ventas_detalle`, `clientes`, `tazas` y
-`comandos_remotos`, sin romper la sincronización actual.
+Este documento describe cómo configurar `SUPABASE_SERVICE_KEY` en el backend de
+PC `PRINCIPAL` y endurecer las escrituras RLS en `productos`, `ventas`,
+`ventas_detalle`, `clientes` y `tazas` sin romper la sincronización actual.
 
-Hoy (antes de esta migración) **todo** — lecturas y escrituras — se hace con la
-**anon key**, y la RLS permite `FOR ALL` (INSERT/UPDATE/DELETE) con anon. Es
-funcional pero inseguro si el proyecto se expone más allá de la red local: cualquiera
-con la anon key (pública, embebida en apps/catálogo) podría escribir en las tablas.
+Las políticas de **lectura (`SELECT`)** y todas las políticas de
+**`comandos_remotos`** son propiedad de las migraciones de `el-serrucho-go`
+(`supabase/migrations`, fases P1-P4 del cierre de lecturas anon). Los scripts de
+este repo (`sql/harden_rls.sql` y `sql/crear_tabla_productos.sql`) no crean
+políticas `"Lectura publica <tabla>"` ni tocan `comandos_remotos`, para que
+volver a ejecutarlos nunca reabra lecturas públicas.
 
-El objetivo final: **lecturas siguen con anon** (el catálogo y apps externas no
-cambian), pero **las escrituras solo las puede hacer quien tenga la `service_role`
-key**, que vive únicamente en el `.env` de esta PC (`PRINCIPAL`).
+La `service_role` key vive únicamente en el `.env` de PC `PRINCIPAL` (nunca en
+apps móviles, navegador ni PCs de caja).
 
 ## Pasos (en este orden exacto)
 
@@ -59,25 +60,21 @@ Recién ahora, con el backend ya reiniciado y probado con la service key:
 1. Abrir Supabase Dashboard → **SQL Editor**.
 2. Pegar el contenido de
    [`sql/harden_rls.sql`](sql/harden_rls.sql) y ejecutarlo.
-3. El script es idempotente (usa `DROP POLICY IF EXISTS` + `CREATE POLICY`), se
-   puede correr más de una vez sin error.
+3. El script es idempotente (usa `DROP POLICY IF EXISTS` + `CREATE POLICY` solo
+   para `service_role`), se puede correr más de una vez sin error y **no reabre
+   lecturas públicas ni toca `comandos_remotos`**.
 4. Al final del script hay una consulta de verificación que lista las policies
-   resultantes por tabla — confirmar que:
-   - `SELECT` sigue disponible para todos (anon incluido) en las 6 tablas.
-   - `INSERT/UPDATE/DELETE` en `productos`, `ventas`, `ventas_detalle`,
-     `clientes`, `tazas` quedaron restringidos a `service_role`.
-   - En `comandos_remotos`: `SELECT` e `INSERT` públicos, `DELETE` restringido a
-     `service_role`, y **dos** policies de `UPDATE` (ver nota abajo).
+   de escritura en `productos`, `ventas`, `ventas_detalle`, `clientes` y `tazas`
+   — confirmar que todas aparecen como `OK - backend` (`service_role`).
 
-> **Por qué `comandos_remotos` conserva un `UPDATE` para la app.**
-> El Serrucho Go marca como `error_local` un comando de sync que quedó colgado
-> (`src/hooks/useSyncStatus.ts`). Si el `UPDATE` quedara solo en `service_role`,
-> esa función de la app dejaría de operar **en silencio**: PostgREST responde
-> 204 afectando cero filas, sin error visible. Por eso el script deja una policy
-> acotada — `WITH CHECK (status = 'error_local')` para que no se pueda marcar un
-> comando como `completado`, más un `GRANT UPDATE (status)` por columna para que
-> no se pueda tocar nada más. Al revisar la salida de verificación, esa segunda
-> policy de `UPDATE` es esperada, no un resto de la configuración vieja.
+> **Propiedad de políticas de lectura y `comandos_remotos`.**
+> Las políticas `SELECT` (lecturas de empleados autenticados) y todas las
+> políticas de `comandos_remotos` son propiedad de las migraciones de
+> `el-serrucho-go` (`supabase/migrations`, fases P1-P4 del endurecimiento de
+> lecturas anon). Ni `sql/harden_rls.sql` ni `sql/crear_tabla_productos.sql`
+> crean `"Lectura publica <tabla>"` ni políticas anon, ni crean/borran políticas
+> de `comandos_remotos`, de modo que re-ejecutarlos contra una base ya
+> endurecida es seguro.
 
 ### 5. Volver a probar sync y el widget
 
@@ -124,13 +121,10 @@ CREATE POLICY "Escritura anon clientes" ON public.clientes
 DROP POLICY IF EXISTS "Escritura service_role tazas" ON public.tazas;
 CREATE POLICY "Escritura anon tazas" ON public.tazas
     FOR ALL USING (true) WITH CHECK (true);
-
--- Rollback de comandos_remotos: vuelve a permitir UPDATE/DELETE con anon
-DROP POLICY IF EXISTS "Actualizacion service_role comandos_remotos" ON public.comandos_remotos;
-DROP POLICY IF EXISTS "Borrado service_role comandos_remotos" ON public.comandos_remotos;
-CREATE POLICY "Escritura anon comandos_remotos" ON public.comandos_remotos
-    FOR ALL USING (true) WITH CHECK (true);
 ```
+
+Para revertir políticas de lectura (`SELECT`) o de `comandos_remotos`, usar los
+scripts de rollback de cada fase (P1-P4) en `el-serrucho-go/supabase/migrations`.
 
 También se puede simplemente vaciar `SUPABASE_SERVICE_KEY=` en el `.env` y
 reiniciar el backend: el código vuelve a usar la anon key para escrituras (por
