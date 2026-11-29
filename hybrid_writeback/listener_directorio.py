@@ -129,10 +129,13 @@ def recuperar_huerfanos():
 
 def _politica_resultado(res, intentos):
     """Traduce el resultado de flujo_directorio_real.registrar a (backend_status,
-    backend_resultado). commit/ya_existe con write habilitado → 'completado'; ok sin
-    commit → preview, sigue 'pendiente'; fallo reintentable → 'pendiente'/'error' según
-    MAX_INTENTOS; fallo ambiguo → 'error' inmediato."""
-    if res["ok"] and lb.check_hybrid_write_enabled() and res.get("etapa") in ("commit", "ya_existe"):
+    backend_resultado). commit/ya_existe → 'completado'; ok sin commit → preview,
+    sigue 'pendiente'; fallo reintentable → 'pendiente'/'error' según MAX_INTENTOS;
+    fallo ambiguo → 'error' inmediato. Las etapas "commit" y "ya_existe" solo las
+    devuelve registrar cuando la ficha ya existe o quedó persistida en Hybrid, así
+    que NO se re-lee el toggle acá: si el widget lo apagó después, reencolar
+    reprocesaría innecesariamente una ficha ya confirmada."""
+    if res["ok"] and res.get("etapa") in ("commit", "ya_existe"):
         return "completado", res["detalle"]
     if res["ok"]:
         return "pendiente", f"[PREVIEW] {res['detalle']}"
