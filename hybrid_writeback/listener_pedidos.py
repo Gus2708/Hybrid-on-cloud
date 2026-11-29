@@ -164,8 +164,11 @@ def _politica_resultado(res, intentos):
     flujo_pedido_real.registrar_pedido a (backend_status, backend_resultado):
     commit real -> 'completado'; ok sin commit -> preview, sigue 'pendiente';
     fallo en etapa reintentable -> 'pendiente'/'error' según MAX_INTENTOS; fallo
-    en etapa ambigua -> 'error' inmediato."""
-    if res["ok"] and lb.check_hybrid_write_enabled() and res.get("etapa") == "commit":
+    en etapa ambigua -> 'error' inmediato. La etapa "commit" solo la devuelve
+    registrar_pedido tras persistir de verdad, así que NO se re-lee el toggle
+    acá: si el widget lo apagó después del commit, reencolar duplicaría el
+    pedido."""
+    if res["ok"] and res.get("etapa") == "commit":
         return "completado", res["detalle"]
     if res["ok"]:
         return "pendiente", f"[PREVIEW] {res['detalle']}"
