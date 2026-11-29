@@ -1,6 +1,13 @@
+import contextlib
+import datetime
+import importlib.util
+import logging
 import os
 import sys
-import datetime
+import types
+import unittest
+from unittest import mock
+
 import pytest
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -253,6 +260,348 @@ class TestFaseStockRegistry:
             }),
             ("confirm", "tok-batch"),
         ]
+
+
+SOURCE = os.path.join(HW_DIR, "listener_writeback.py")
+
+
+class FakeEnv:
+    """Mutable write toggle (widget setting) as seen by lb.check_hybrid_write_enabled."""
+
+    def __init__(self, write_enabled):
+        self.write_enabled = write_enabled
+
+
+class FakeWritebackQueue:
+    """In-memory ordenes_cambio_items behind lb.rest."""
+
+    def __init__(self, rows):
+        self.rows = []
+        for idx, raw in enumerate(rows, start=1):
+            row = {
+                "id": idx,
+                "orden_id": 500,
+                "codigo_producto": f"000{idx}",
+                "descripcion": f"Item {idx}",
+                "delta": 5.0,
+                "existencia_actual": 10.0,
+                "nueva_existencia": 15.0,
+                "backend_intentos": 0,
+                "precio_actual": None,
+                "nuevo_precio": None,
+                "costo": None,
+                "nueva_descripcion": None,
+                "nueva_referencia": None,
+                "ordenes_cambio": {"status": "emitido", "creado_por": "u1"},
+                "backend_status": "pendiente",
+                "backend_resultado": None,
+                "backend_aplicado_en": None,
+            }
+            row.update(raw)
+            self.rows.append(row)
+        self.patches = []
+
+    def row_by_id(self, iid):
+        for r in self.rows:
+            if r["id"] == iid:
+                return r
+        raise KeyError(iid)
+
+    def rest(self, method, path, body=None, extra_headers=None):
+        if method == "GET" and path.startswith("ordenes_cambio_items?"):
+            out = []
+            for r in self.rows:
+                cab = r.get("ordenes_cambio") or {}
+                if (
+                    r["backend_status"] == "pendiente"
+                    and cab.get("status") == "emitido"
+                    and cab.get("creado_por")
+                ):
+                    out.append(dict(r))
+            return out
+        if method == "PATCH" and path.startswith("ordenes_cambio_items?id=eq."):
+            iid = int(path.split("id=eq.", 1)[1])
+            self.row_by_id(iid).update(body)
+            self.patches.append((iid, dict(body)))
+            return None
+        raise AssertionError(f"unexpected REST call: {method} {path}")
+
+
+class FakeStockRobot:
+    """Stands in for flujo_stock_real.ajustar_stock / ajustar_stock_lote (no hardware)."""
+
+    def __init__(self, result=None, raises=None, after_call=None):
+        self.result = result
+        self.raises = raises
+        self.after_call = after_call
+        self.calls = []
+
+    def ajustar_stock(self, codigo, cantidad, commit=False, delta=False):
+        self.calls.append(
+            {"fn": "ajustar_stock", "codigo": codigo, "cantidad": cantidad, "commit": commit, "delta": delta}
+        )
+        if self.raises:
+            raise self.raises
+        if self.after_call:
+            self.after_call()
+        if self.result is not None:
+            return dict(self.result)
+        etapa = "commit" if commit else "preview"
+        return {"ok": True, "etapa": etapa, "detalle": f"fake {etapa}"}
+
+    def ajustar_stock_lote(self, lote, commit=False):
+        self.calls.append(
+            {"fn": "ajustar_stock_lote", "lote": [dict(x) for x in lote], "commit": commit}
+        )
+        if self.raises:
+            raise self.raises
+        if self.after_call:
+            self.after_call()
+        if self.result is not None:
+            return dict(self.result)
+        etapa = "commit" if commit else "preview"
+        return {
+            "ok": True,
+            "etapa": etapa,
+            "detalle": f"fake lote {etapa}",
+            "resultados": {
+                entry["item_id"]: {"ok": True, "etapa": etapa, "detalle": f"fake {etapa}"}
+                for entry in lote
+            },
+        }
+
+
+def _make_fake_runtime_modules():
+    fake_hh = types.ModuleType("hybrid_health")
+    fake_hh.verificar_hybrid_listo = lambda target_pid=None: (True, "ok", [])
+
+    fake_abrir = types.ModuleType("abrir_hybrid")
+    fake_abrir.usuario_hybrid_para = lambda _cid: "SU"
+    fake_abrir.sesion_para = lambda *_a, **_k: contextlib.nullcontext()
+    fake_abrir.minimizar_aislada = lambda: None
+    return {"hybrid_health": fake_hh, "abrir_hybrid": fake_abrir}
+
+
+def load_writeback_listener(env, robot, queue):
+    """Load the REAL listener_writeback module with every unsafe dependency faked."""
+    fake_lb = types.ModuleType("listener_base")
+    log = logging.getLogger("test_listener_writeback_public")
+    log.addHandler(logging.NullHandler())
+    log.propagate = False
+    fake_lb.AVISO_SIN_SERVICE_KEY = None
+    fake_lb.setup_logging = lambda nombre, archivo: log
+    fake_lb.rest = queue.rest
+    fake_lb.check_hybrid_write_enabled = lambda: env.write_enabled
+
+    def _never(*a, **k):
+        raise AssertionError("loop/priority helpers must not run in unit tests")
+
+    fake_lb.correr_loop = fake_lb.hay_pendientes_prioritarios = _never
+
+    fake_stock = types.ModuleType("flujo_stock_real")
+    fake_stock.ajustar_stock = robot.ajustar_stock
+    fake_stock.ajustar_stock_lote = robot.ajustar_stock_lote
+    fake_stock._cerrar_ficha_si_abierta = lambda: None
+
+    fake_precio = types.ModuleType("flujo_precio_real")
+    fake_precio.db_costo_usd = lambda _codigo: None
+    fake_precio.set_precio_costo = _never
+
+    fake_ficha = types.ModuleType("flujo_ficha_real")
+    fake_ficha.set_ficha = _never
+
+    fake_bwr = types.ModuleType("bot_writeback_registry")
+    fake_bwr.obtener_max_inv_id = lambda: 100
+    fake_bwr.registrar_inflight = lambda **_k: "tok-test"
+    fake_bwr.confirmar_desde_dbisam = lambda _tok: [101]
+    fake_bwr.cancelar_inflight = lambda _tok: None
+
+    fake_safety = types.ModuleType("safety_control")
+
+    @contextlib.contextmanager
+    def control_seguro(*a, **k):
+        yield None
+
+    fake_safety.control_seguro = control_seguro
+
+    fakes = {
+        "listener_base": fake_lb,
+        "flujo_stock_real": fake_stock,
+        "flujo_precio_real": fake_precio,
+        "flujo_ficha_real": fake_ficha,
+        "bot_writeback_registry": fake_bwr,
+        "safety_control": fake_safety,
+        **_make_fake_runtime_modules(),
+    }
+    spec = importlib.util.spec_from_file_location("listener_writeback_under_test", SOURCE)
+    mod = importlib.util.module_from_spec(spec)
+    previo = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        with mock.patch.dict(sys.modules, fakes):
+            spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = previo
+    return mod
+
+
+class ListenerWritebackPublicCase(unittest.TestCase):
+    def process(
+        self,
+        write_enabled=True,
+        result=None,
+        raises=None,
+        after_call=None,
+        rows=None,
+        **item_fields,
+    ):
+        """Poll the fake queue and process through the real public functions."""
+        if rows is None:
+            rows = [item_fields]
+        self.env = FakeEnv(write_enabled)
+        self.queue = FakeWritebackQueue(rows)
+        self.robot = FakeStockRobot(
+            result=result,
+            raises=raises,
+            after_call=(lambda: after_call(self.env)) if after_call else None,
+        )
+        self.mod = load_writeback_listener(self.env, self.robot, self.queue)
+        with mock.patch.dict(sys.modules, _make_fake_runtime_modules()):
+            self.mod.procesar_pendientes(self.mod.get_pendientes())
+        return self.queue.rows[0] if len(self.queue.rows) == 1 else self.queue.rows
+
+
+class TestPostCommitToggleRace(ListenerWritebackPublicCase):
+    def test_commit_stays_completado_when_write_toggle_turns_off_after_commit(self):
+        row = self.process(
+            write_enabled=True,
+            after_call=lambda env: setattr(env, "write_enabled", False),
+        )
+
+        self.assertEqual(len(self.robot.calls), 1)
+        self.assertIs(self.robot.calls[0]["commit"], True)
+        self.assertEqual(row["backend_status"], "completado")
+        self.assertEqual(row["backend_resultado"], "Stock: fake commit")
+        self.assertIsNotNone(row["backend_aplicado_en"])
+        self.assertEqual(row["backend_intentos"], 1)
+        self.assertEqual(
+            [p["backend_status"] for _, p in self.queue.patches],
+            ["aplicando", "completado"],
+        )
+        self.assertEqual(self.mod.get_pendientes(), [])  # not requeued
+
+    def test_batch_commit_stays_completado_when_write_toggle_turns_off_after_commit(self):
+        rows = self.process(
+            write_enabled=True,
+            rows=[
+                {"id": 1, "codigo_producto": "A", "delta": 3.0, "nueva_existencia": 13.0},
+                {"id": 2, "codigo_producto": "B", "delta": -2.0, "nueva_existencia": 8.0},
+            ],
+            after_call=lambda env: setattr(env, "write_enabled", False),
+        )
+
+        self.assertEqual(len(self.robot.calls), 1)
+        self.assertEqual(self.robot.calls[0]["fn"], "ajustar_stock_lote")
+        self.assertIs(self.robot.calls[0]["commit"], True)
+        for row in rows:
+            self.assertEqual(row["backend_status"], "completado")
+            self.assertEqual(row["backend_resultado"], "Stock: fake commit")
+            self.assertIsNotNone(row["backend_aplicado_en"])
+        self.assertEqual(self.mod.get_pendientes(), [])
+
+
+class TestPreviousBehaviorKept(ListenerWritebackPublicCase):
+    def test_commit_with_toggle_unchanged_is_completado(self):
+        row = self.process(write_enabled=True)
+        self.assertIs(self.robot.calls[0]["commit"], True)
+        self.assertEqual(row["backend_status"], "completado")
+        self.assertIsNotNone(row["backend_aplicado_en"])
+
+    def test_preview_stays_pendiente(self):
+        row = self.process(write_enabled=False)
+        self.assertEqual(len(self.robot.calls), 1)
+        self.assertIs(self.robot.calls[0]["commit"], False)
+        self.assertEqual(row["backend_status"], "pendiente")
+        self.assertEqual(row["backend_resultado"], "Stock: [PREVIEW] fake preview")
+        self.assertIsNone(row["backend_aplicado_en"])
+
+    def test_preview_stays_pendiente_when_toggle_turns_on_after_preview(self):
+        row = self.process(
+            write_enabled=False,
+            after_call=lambda env: setattr(env, "write_enabled", True),
+        )
+        self.assertEqual(len(self.robot.calls), 1)
+        self.assertIs(self.robot.calls[0]["commit"], False)
+        self.assertEqual(row["backend_status"], "pendiente")
+        self.assertEqual(row["backend_resultado"], "Stock: [PREVIEW] fake preview")
+        self.assertIsNone(row["backend_aplicado_en"])
+
+    def test_retryable_stage_boundary(self):
+        res = {"ok": False, "etapa": "carga/conteo", "detalle": "no cargó"}
+        for previos, esperado in ((0, "pendiente"), (1, "pendiente"), (2, "error")):
+            with self.subTest(backend_intentos=previos):
+                row = self.process(result=res, backend_intentos=previos)
+                self.assertEqual(len(self.robot.calls), 1)
+                self.assertEqual(row["backend_status"], esperado)
+                self.assertEqual(row["backend_resultado"], "Stock: no cargó")
+                self.assertEqual(row["backend_intentos"], previos + 1)
+
+    def test_uncertain_outcomes_fail_immediately_without_retry(self):
+        for etapa in ("totalizar", "verificacion_db"):
+            with self.subTest(etapa=etapa):
+                row = self.process(
+                    result={"ok": False, "etapa": etapa, "detalle": "dudoso"}
+                )
+                self.assertEqual(len(self.robot.calls), 1)
+                self.assertEqual(row["backend_status"], "error")
+                self.assertIn("dudoso | ATENCIÓN", row["backend_resultado"])
+
+    def test_exception_fails_immediately_without_retry(self):
+        row = self.process(raises=RuntimeError("boom"))
+        self.assertEqual(len(self.robot.calls), 1)
+        self.assertEqual(row["backend_status"], "error")
+        self.assertIn("excepción: RuntimeError('boom')", row["backend_resultado"])
+        self.assertIn("ATENCIÓN", row["backend_resultado"])
+
+    def test_continuous_loop_skips_when_toggle_off_before_processing(self):
+        class _StopLoop(Exception):
+            pass
+
+        log = logging.getLogger("test_listener_writeback_loop")
+        log.addHandler(logging.NullHandler())
+        log.propagate = False
+
+        calls = {"pendientes": 0, "procesar": 0, "huerfanos": 0}
+
+        def get_pendientes():
+            calls["pendientes"] += 1
+            return [{"id": 1}]
+
+        def procesar_pendientes(rows):
+            calls["procesar"] += 1
+
+        def recuperar_huerfanos():
+            calls["huerfanos"] += 1
+
+        with (
+            mock.patch.object(lb, "check_hybrid_write_enabled", return_value=False),
+            mock.patch.object(lb.time, "sleep", side_effect=_StopLoop),
+        ):
+            with self.assertRaises(_StopLoop):
+                lb.correr_loop(
+                    log,
+                    SOURCE,
+                    "listener_writeback",
+                    get_pendientes,
+                    procesar_pendientes,
+                    recuperar_huerfanos,
+                    once=False,
+                    sujeto="items",
+                )
+
+        self.assertEqual(calls["huerfanos"], 1)
+        self.assertEqual(calls["pendientes"], 0)
+        self.assertEqual(calls["procesar"], 0)
 
 
 
